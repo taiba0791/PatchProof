@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, Request
+from fastapi.responses import JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 import os
@@ -17,6 +18,9 @@ load_dotenv(ROOT_DIR / '.env')
 
 # MongoDB connection
 from lib.db import client, db, ensure_indexes
+from routers.scans import router as scans_router
+from routers.me import router as me_router
+from clerk_auth import clerk_router
 
 
 # Startup runs before the yield, shutdown after it. Add your own setup/teardown here.
@@ -63,13 +67,30 @@ async def get_status_checks():
     status_checks = await db.status_checks.find().to_list(1000)
     return [StatusCheck(**status_check) for status_check in status_checks]
 
+# PatchProof scan engine: /api/scan, /api/scans, /api/scans/{scan_id}, /api/stats
+api_router.include_router(scans_router)
+# Signed-in user's profile, VS Code key and personal stats: /api/me, /api/me/key, /api/me/stats
+api_router.include_router(me_router)
+
+@api_router.get("/health")
+async def api_health():
+    return {"status": "ok"}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
 # Include the router in the main app
 app.include_router(api_router)
+app.include_router(clerk_router)  # /api/clerk/config and /api/__clerk/*
 
+# PatchProof is called from editor extensions and other sites, so /api accepts any origin (no cookies are used).
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_credentials=False,
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -80,3 +101,20 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+MAX_BODY_BYTES = 1024 * 1024  # 1 MB
+
+
+@app.middleware("http")
+async def limit_body_size(request: Request, call_next):
+    length = request.headers.get("content-length", "")
+    if length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse({"detail": "Request too large: the limit is 1 MB."}, status_code=413)
+    return await call_next(request)
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    # Details stay in the server log (path only: never bodies, keys or file contents).
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "Something went wrong, please try again."}, status_code=500)

@@ -1,4 +1,4 @@
-git status# PatchProof
+ PatchProof
 
 **Your AI writes the code. PatchProof checks it before you trust it.**
 
